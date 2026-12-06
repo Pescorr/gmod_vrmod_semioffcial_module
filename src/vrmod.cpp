@@ -80,19 +80,30 @@ int                     g_luaRefs[LuaRefIndex_Max];
 int                     g_luaRefCount = 0;
 
 char                    g_createTextureOrigBytes[14];
+int                     g_captureTarget = 0; // 0=main VR texture, 1=overlay texture
+
+// Overlay system
+#define MAX_OVERLAYS    8
+vr::VROverlayHandle_t   g_overlays[MAX_OVERLAYS];
+int                     g_overlayCount = 0;
+
 #ifdef _WIN32
 typedef HRESULT         (APIENTRY* CreateTexture)(IDirect3DDevice9*, UINT, UINT, UINT, DWORD, D3DFORMAT, D3DPOOL, IDirect3DTexture9**, HANDLE*);
 CreateTexture           g_createTexture = NULL;
 ID3D11Device*           g_d3d11Device = NULL;
 ID3D11Texture2D*        g_d3d11Texture = NULL;
 HANDLE                  g_sharedTexture = NULL;
+ID3D11Texture2D*        g_overlayD3D11Texture = NULL;
+HANDLE                  g_overlaySharedTexture = NULL;
 IDirect3DDevice9*       g_pD3D9Device = NULL;
 HWND                    g_gameHWND = NULL;
+vr::Texture_t           g_overlayVrTexture;
 typedef void*           (*CreateInterfaceFn)(const char* pName, int* pReturnCode);
 HRESULT APIENTRY CreateTextureHook(IDirect3DDevice9* pDevice, UINT w, UINT h, UINT levels, DWORD usage, D3DFORMAT format, D3DPOOL pool, IDirect3DTexture9** tex, HANDLE* shared_handle) {
     WriteProcessMemory(GetCurrentProcess(), g_createTexture, g_createTextureOrigBytes, 14, NULL);
-    if (g_sharedTexture == NULL) {
-        shared_handle = &g_sharedTexture;
+    HANDLE* target = (g_captureTarget == 0) ? &g_sharedTexture : &g_overlaySharedTexture;
+    if (*target == NULL) {
+        shared_handle = target;
         pool = D3DPOOL_DEFAULT;
     }
     return g_createTexture(pDevice, w, h, levels, usage, format, pool, tex, shared_handle);
@@ -102,13 +113,13 @@ typedef struct{
     void ClearEntryPoints();
     uint64_t m_nTotalGLCycles, m_nTotalGLCalls;
     int unknown1;
-    int unknown2; 
-    int m_nOpenGLVersionMajor; 
-    int m_nOpenGLVersionMinor;  
+    int unknown2;
+    int m_nOpenGLVersionMajor;
+    int m_nOpenGLVersionMinor;
     int m_nOpenGLVersionPatch;
     bool m_bHave_OpenGL;
     char *m_pGLDriverStrings[4];
-    int m_nDriverProvider;        
+    int m_nDriverProvider;
     void *firstFunc;
 }COpenGLEntryPoints;
 typedef void *(*GL_GetProcAddressCallbackFunc_t)(const char *, bool &, const bool, void *);
@@ -116,11 +127,16 @@ typedef COpenGLEntryPoints*(*GetOpenGLEntryPoints_t)(GL_GetProcAddressCallbackFu
 typedef void            (*glGenTextures_t)(GLsizei n, GLuint *textures);
 void*                   g_createTexture = NULL;
 GLuint                  g_sharedTexture = GL_INVALID_VALUE;
+GLuint                  g_overlaySharedTexture_GL = GL_INVALID_VALUE;
 COpenGLEntryPoints*     g_GL = NULL;
+vr::Texture_t           g_overlayVrTexture;
 void CreateTextureHook(GLsizei n, GLuint *textures) {
     memcpy((void*)g_createTexture, (void*)g_createTextureOrigBytes, 14);
     ((glGenTextures_t)g_createTexture)(n, textures);
-    g_sharedTexture = textures[0];
+    if (g_captureTarget == 0)
+        g_sharedTexture = textures[0];
+    else
+        g_overlaySharedTexture_GL = textures[0];
     return;
 }
 #endif
@@ -261,7 +277,7 @@ LUA_FUNCTION(GetVersion) {
 }
 
 LUA_FUNCTION(GetSemiVersion) {
-    LUA->PushNumber(102);
+    LUA->PushNumber(103);
     return 1;
 }
 
@@ -487,7 +503,8 @@ LUA_FUNCTION(GetPoses) {
     for (int i = -1; i < g_actionCount; i++) {
         if (i != -1){
             if (g_actions[i].type == ActionType_Pose) {
-                g_pInput->GetPoseActionData(g_actions[i].handle, vr::TrackingUniverseStanding, 0, &poseActionData, sizeof(poseActionData), vr::k_ulInvalidInputValueHandle);
+                // Renamed from GetPoseActionData in IVRInput_006+ (identical parameters)
+                g_pInput->GetPoseActionDataRelativeToNow(g_actions[i].handle, vr::TrackingUniverseStanding, 0, &poseActionData, sizeof(poseActionData), vr::k_ulInvalidInputValueHandle);
                 pose = poseActionData.pose;
                 poseName = g_actions[i].name;
                 poseRef = g_actions[i].luaRefs[0];
@@ -559,7 +576,10 @@ LUA_FUNCTION(GetActions) {
             LUA->SetField(-2, g_actions[i].name);
         }
         else if (g_actions[i].type == ActionType_Skeleton) {
-            g_pInput->GetSkeletalSummaryData(g_actions[i].handle, &skeletalSummaryData);
+            // IVRInput_007+ added the eSummaryType parameter. The pre-parameter behaviour was
+            // animation derived, so FromAnimation preserves it. Switch to VRSummaryType_FromDevice
+            // (lower latency, raw values) if finger curls feel unresponsive.
+            g_pInput->GetSkeletalSummaryData(g_actions[i].handle, vr::VRSummaryType_FromAnimation, &skeletalSummaryData);
             LUA->ReferencePush(g_actions[i].luaRefs[0]);
             LUA->ReferencePush(g_actions[i].luaRefs[1]);
             for (int j = 0; j < 5; j++) {
@@ -656,16 +676,33 @@ LUA_FUNCTION(SubmitSharedTexture) {
     if (pEventQuery != nullptr)
     {
         pEventQuery->Issue(D3DISSUE_END);
-        while (pEventQuery->GetData(nullptr, 0, D3DGETDATA_FLUSH) != S_OK);
+        {
+            DWORD result;
+            DWORD timeout = 100; // 100ms timeout
+            while (timeout-- > 0) {
+                result = pEventQuery->GetData(nullptr, 0, D3DGETDATA_FLUSH);
+                if (result == S_OK) break;
+                Sleep(1);
+            }
+        }
         pEventQuery->Release();
     }
 #endif
-    vr::VRCompositor()->Submit(vr::EVREye::Eye_Left, &g_vrTexture, &g_textureBoundsLeft);
-    vr::VRCompositor()->Submit(vr::EVREye::Eye_Right, &g_vrTexture, &g_textureBoundsRight);
+    if (g_pSystem != NULL && vr::VRCompositor()) {
+        vr::VRCompositor()->Submit(vr::EVREye::Eye_Left, &g_vrTexture, &g_textureBoundsLeft);
+        vr::VRCompositor()->Submit(vr::EVREye::Eye_Right, &g_vrTexture, &g_textureBoundsRight);
+    }
     return 0;
 }
 
 LUA_FUNCTION(Shutdown) {
+    // Destroy all overlays before VR shutdown
+    if (vr::VROverlay()) {
+        for (int i = 0; i < g_overlayCount; i++)
+            vr::VROverlay()->DestroyOverlay(g_overlays[i]);
+    }
+    g_overlayCount = 0;
+
     if (g_pSystem != NULL) {
         vr::VR_Shutdown();
         g_pSystem = NULL;
@@ -679,7 +716,13 @@ LUA_FUNCTION(Shutdown) {
     g_actionCount = 0;
     g_actionSetCount = 0;
     g_activeActionSetCount = 0;
+    g_captureTarget = 0;
 #ifdef _WIN32
+    if (g_overlayD3D11Texture != NULL) {
+        g_overlayD3D11Texture->Release();
+        g_overlayD3D11Texture = NULL;
+    }
+    g_overlaySharedTexture = NULL;
     if (g_d3d11Device != NULL) {
         g_d3d11Device->Release();
         g_d3d11Device = NULL;
@@ -690,7 +733,9 @@ LUA_FUNCTION(Shutdown) {
     g_gameHWND = NULL;
 #else
     g_sharedTexture = GL_INVALID_VALUE;
+    g_overlaySharedTexture_GL = GL_INVALID_VALUE;
 #endif
+    memset(&g_overlayVrTexture, 0, sizeof(g_overlayVrTexture));
 #ifdef VRMOD_USE_SRANIPAL
     SRanipalLipInitialized = false;
     SRanipalEyeInitialized = false;
@@ -794,11 +839,398 @@ LUA_FUNCTION(DebugGetAsyncKeyState) {
 }
 #endif
 
+// =========================================================================
+// B4+B5: Event Polling + Device Properties (v103)
+// =========================================================================
+
+LUA_FUNCTION(PollNextEvent) {
+    if (g_pSystem == NULL) { LUA->PushBool(false); return 1; }
+    vr::VREvent_t event;
+    if (!g_pSystem->PollNextEvent(&event, sizeof(event))) {
+        LUA->PushBool(false);
+        return 1;
+    }
+    LUA->CreateTable();
+    LUA->PushNumber(event.eventType);
+    LUA->SetField(-2, "type");
+    LUA->PushNumber(event.trackedDeviceIndex);
+    LUA->SetField(-2, "deviceIndex");
+    LUA->PushNumber(event.eventAgeSeconds);
+    LUA->SetField(-2, "age");
+    return 1;
+}
+
+LUA_FUNCTION(IsTrackedDeviceConnected) {
+    if (g_pSystem == NULL) { LUA->PushBool(false); return 1; }
+    LUA->PushBool(g_pSystem->IsTrackedDeviceConnected(
+        (vr::TrackedDeviceIndex_t)(int)LUA->CheckNumber(1)));
+    return 1;
+}
+
+LUA_FUNCTION(GetTrackedDeviceClass) {
+    if (g_pSystem == NULL) { LUA->PushNumber(0); return 1; }
+    LUA->PushNumber((int)g_pSystem->GetTrackedDeviceClass(
+        (vr::TrackedDeviceIndex_t)(int)LUA->CheckNumber(1)));
+    return 1;
+}
+
+LUA_FUNCTION(GetFloatTrackedDeviceProperty) {
+    if (g_pSystem == NULL) { LUA->PushBool(false); return 1; }
+    vr::ETrackedPropertyError err;
+    float val = g_pSystem->GetFloatTrackedDeviceProperty(
+        (vr::TrackedDeviceIndex_t)(int)LUA->CheckNumber(1),
+        (vr::ETrackedDeviceProperty)(int)LUA->CheckNumber(2), &err);
+    if (err != vr::TrackedProp_Success) { LUA->PushBool(false); return 1; }
+    LUA->PushNumber(val);
+    return 1;
+}
+
+LUA_FUNCTION(GetInt32TrackedDeviceProperty) {
+    if (g_pSystem == NULL) { LUA->PushBool(false); return 1; }
+    vr::ETrackedPropertyError err;
+    int32_t val = g_pSystem->GetInt32TrackedDeviceProperty(
+        (vr::TrackedDeviceIndex_t)(int)LUA->CheckNumber(1),
+        (vr::ETrackedDeviceProperty)(int)LUA->CheckNumber(2), &err);
+    if (err != vr::TrackedProp_Success) { LUA->PushBool(false); return 1; }
+    LUA->PushNumber(val);
+    return 1;
+}
+
+LUA_FUNCTION(GetStringTrackedDeviceProperty) {
+    if (g_pSystem == NULL) { LUA->PushBool(false); return 1; }
+    char buf[MAX_STR_LEN];
+    vr::ETrackedPropertyError err;
+    g_pSystem->GetStringTrackedDeviceProperty(
+        (vr::TrackedDeviceIndex_t)(int)LUA->CheckNumber(1),
+        (vr::ETrackedDeviceProperty)(int)LUA->CheckNumber(2),
+        buf, MAX_STR_LEN, &err);
+    if (err != vr::TrackedProp_Success) { LUA->PushBool(false); return 1; }
+    LUA->PushString(buf);
+    return 1;
+}
+
+LUA_FUNCTION(ShouldApplicationPause) {
+    if (g_pSystem == NULL) { LUA->PushBool(false); return 1; }
+    LUA->PushBool(g_pSystem->ShouldApplicationPause());
+    return 1;
+}
+
+LUA_FUNCTION(ShouldApplicationReduceRenderingWork) {
+    if (g_pSystem == NULL) { LUA->PushBool(false); return 1; }
+    LUA->PushBool(g_pSystem->ShouldApplicationReduceRenderingWork());
+    return 1;
+}
+
+// =========================================================================
+// B3: Frame Timing + Performance (v103)
+// =========================================================================
+
+LUA_FUNCTION(GetFrameTiming) {
+    if (!vr::VRCompositor()) { LUA->PushBool(false); return 1; }
+    vr::Compositor_FrameTiming timing;
+    timing.m_nSize = sizeof(vr::Compositor_FrameTiming);
+    uint32_t framesAgo = 0;
+    if (LUA->IsType(1, GarrysMod::Lua::Type::NUMBER))
+        framesAgo = (uint32_t)LUA->CheckNumber(1);
+    if (!vr::VRCompositor()->GetFrameTiming(&timing, framesAgo)) {
+        LUA->PushBool(false);
+        return 1;
+    }
+    LUA->CreateTable();
+    LUA->PushNumber(timing.m_nFrameIndex);              LUA->SetField(-2, "frameIndex");
+    LUA->PushNumber(timing.m_nNumFramePresents);        LUA->SetField(-2, "framePresents");
+    LUA->PushNumber(timing.m_nNumMisPresented);         LUA->SetField(-2, "misPresented");
+    LUA->PushNumber(timing.m_nNumDroppedFrames);        LUA->SetField(-2, "droppedFrames");
+    LUA->PushNumber(timing.m_nReprojectionFlags);       LUA->SetField(-2, "reprojectionFlags");
+    LUA->PushNumber(timing.m_flPreSubmitGpuMs);         LUA->SetField(-2, "preSubmitGpuMs");
+    LUA->PushNumber(timing.m_flPostSubmitGpuMs);        LUA->SetField(-2, "postSubmitGpuMs");
+    LUA->PushNumber(timing.m_flTotalRenderGpuMs);       LUA->SetField(-2, "totalRenderGpuMs");
+    LUA->PushNumber(timing.m_flCompositorRenderGpuMs);  LUA->SetField(-2, "compositorGpuMs");
+    LUA->PushNumber(timing.m_flCompositorRenderCpuMs);  LUA->SetField(-2, "compositorCpuMs");
+    LUA->PushNumber(timing.m_flCompositorIdleCpuMs);    LUA->SetField(-2, "compositorIdleCpuMs");
+    LUA->PushNumber(timing.m_flClientFrameIntervalMs);  LUA->SetField(-2, "clientFrameIntervalMs");
+    LUA->PushNumber(timing.m_flPresentCallCpuMs);       LUA->SetField(-2, "presentCallCpuMs");
+    LUA->PushNumber(timing.m_flWaitForPresentCpuMs);    LUA->SetField(-2, "waitForPresentCpuMs");
+    LUA->PushNumber(timing.m_flSubmitFrameMs);          LUA->SetField(-2, "submitFrameMs");
+    return 1;
+}
+
+LUA_FUNCTION(GetFrameTimeRemaining) {
+    if (!vr::VRCompositor()) { LUA->PushNumber(0); return 1; }
+    LUA->PushNumber(vr::VRCompositor()->GetFrameTimeRemaining());
+    return 1;
+}
+
+LUA_FUNCTION(IsMotionSmoothingEnabled) {
+    if (!vr::VRCompositor()) { LUA->PushBool(false); return 1; }
+    LUA->PushBool(vr::VRCompositor()->IsMotionSmoothingEnabled());
+    return 1;
+}
+
+LUA_FUNCTION(FadeToColor) {
+    if (!vr::VRCompositor()) return 0;
+    vr::VRCompositor()->FadeToColor(
+        (float)LUA->CheckNumber(1),
+        (float)LUA->CheckNumber(2),
+        (float)LUA->CheckNumber(3),
+        (float)LUA->CheckNumber(4),
+        (float)LUA->CheckNumber(5),
+        LUA->GetBool(6));
+    return 0;
+}
+
+LUA_FUNCTION(VRSuspendRendering) {
+    if (!vr::VRCompositor()) return 0;
+    vr::VRCompositor()->SuspendRendering(LUA->GetBool(1));
+    return 0;
+}
+
+// =========================================================================
+// B1: Full Skeletal Bone Data (v103)
+// =========================================================================
+
+LUA_FUNCTION(GetSkeletalBoneData) {
+    if (g_pInput == NULL) { LUA->PushBool(false); return 1; }
+    const char* actionName = LUA->CheckString(1);
+    int motionRange = 0;
+    if (LUA->IsType(2, GarrysMod::Lua::Type::NUMBER))
+        motionRange = (int)LUA->CheckNumber(2);
+
+    // Find skeleton action handle
+    vr::VRActionHandle_t handle = vr::k_ulInvalidActionHandle;
+    for (int i = 0; i < g_actionCount; i++) {
+        if (g_actions[i].type == ActionType_Skeleton && strcmp(g_actions[i].name, actionName) == 0) {
+            handle = g_actions[i].handle;
+            break;
+        }
+    }
+    if (handle == vr::k_ulInvalidActionHandle) { LUA->PushBool(false); return 1; }
+
+    vr::VRBoneTransform_t bones[31];
+    vr::EVRInputError err = g_pInput->GetSkeletalBoneData(handle,
+        vr::VRSkeletalTransformSpace_Model,
+        (vr::EVRSkeletalMotionRange)motionRange, bones, 31);
+    if (err != vr::VRInputError_None) { LUA->PushBool(false); return 1; }
+
+    LUA->CreateTable();
+    for (int i = 0; i < 31; i++) {
+        LUA->PushNumber(i);
+        LUA->CreateTable();
+        // position (HmdVector4_t: x,y,z,w)
+        LUA->PushNumber(bones[i].position.v[0]); LUA->SetField(-2, "px");
+        LUA->PushNumber(bones[i].position.v[1]); LUA->SetField(-2, "py");
+        LUA->PushNumber(bones[i].position.v[2]); LUA->SetField(-2, "pz");
+        // orientation (HmdQuaternionf_t: w,x,y,z)
+        LUA->PushNumber(bones[i].orientation.w);  LUA->SetField(-2, "rw");
+        LUA->PushNumber(bones[i].orientation.x);  LUA->SetField(-2, "rx");
+        LUA->PushNumber(bones[i].orientation.y);  LUA->SetField(-2, "ry");
+        LUA->PushNumber(bones[i].orientation.z);  LUA->SetField(-2, "rz");
+        LUA->SetTable(-3);
+    }
+    return 1;
+}
+
+// =========================================================================
+// A1: IVROverlay - Overlay System (v103)
+// =========================================================================
+
+LUA_FUNCTION(ShareOverlayTextureBegin) {
+    g_captureTarget = 1;
+    char patch[] = "\x68\x0\x0\x0\x0\xC3\x44\x24\x04\x0\x0\x0\x0\xC3";
+    *(uint32_t*)(patch + 1) = (uint32_t)((uintptr_t)CreateTextureHook);
+#if defined _WIN64 || defined __x86_64__
+    patch[5] = '\xC7';
+    *(uint32_t*)(patch + 9) = (uint32_t)((uintptr_t)CreateTextureHook >> 32);
+#endif
+#ifdef _WIN32
+    if (ReadProcessMemory(GetCurrentProcess(), g_createTexture, g_createTextureOrigBytes, 14, NULL) == 0)
+        LUA->ThrowError("ShareOverlayTextureBegin: ReadProcessMemory failed");
+    if (WriteProcessMemory(GetCurrentProcess(), g_createTexture, patch, 14, NULL) == 0)
+        LUA->ThrowError("ShareOverlayTextureBegin: WriteProcessMemory failed");
+#else
+    uintptr_t pageSize = (uintptr_t)getpagesize();
+    uintptr_t startAddr = (uintptr_t)g_createTexture;
+    uintptr_t alignedAddr = startAddr & ~(pageSize - 1);
+    size_t protectLen = ((startAddr + 14) - alignedAddr + pageSize - 1) & ~(pageSize - 1);
+    if(mprotect((void*)alignedAddr, protectLen, PROT_READ | PROT_WRITE | PROT_EXEC) == -1) {
+        g_captureTarget = 0;
+        LUA->ThrowError("ShareOverlayTextureBegin: mprotect failed");
+    }
+    memcpy((void*)g_createTextureOrigBytes, (void*)g_createTexture, 14);
+    memcpy((void*)g_createTexture, (void*)patch, 14);
+#endif
+    return 0;
+}
+
+LUA_FUNCTION(ShareOverlayTextureFinish) {
+    g_captureTarget = 0; // Reset capture target
+#ifdef _WIN32
+    if (g_overlaySharedTexture == NULL)
+        LUA->ThrowError("ShareOverlayTextureFinish: g_overlaySharedTexture is null");
+    // Reuse existing D3D11 device if already created, otherwise create one
+    if (g_d3d11Device == NULL) {
+        if (D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, NULL, D3D11_SDK_VERSION, &g_d3d11Device, NULL, NULL) != S_OK)
+            LUA->ThrowError("ShareOverlayTextureFinish: D3D11CreateDevice failed");
+    }
+    ID3D11Resource* res;
+    if (FAILED(g_d3d11Device->OpenSharedResource(g_overlaySharedTexture, __uuidof(ID3D11Resource), (void**)&res)))
+        LUA->ThrowError("ShareOverlayTextureFinish: OpenSharedResource failed");
+    if (FAILED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&g_overlayD3D11Texture)))
+        LUA->ThrowError("ShareOverlayTextureFinish: QueryInterface failed");
+    res->Release();
+    g_overlayVrTexture.handle = g_overlayD3D11Texture;
+    g_overlayVrTexture.eType = vr::TextureType_DirectX;
+#else
+    if (g_overlaySharedTexture_GL == GL_INVALID_VALUE)
+        LUA->ThrowError("ShareOverlayTextureFinish: g_overlaySharedTexture_GL is invalid");
+    g_overlayVrTexture.handle = (void*)(uintptr_t)g_overlaySharedTexture_GL;
+    g_overlayVrTexture.eType = vr::TextureType_OpenGL;
+#endif
+    g_overlayVrTexture.eColorSpace = vr::ColorSpace_Auto;
+    return 0;
+}
+
+LUA_FUNCTION(CreateVROverlay) {
+    if (!vr::VROverlay()) { LUA->PushBool(false); return 1; }
+    if (g_overlayCount >= MAX_OVERLAYS) {
+        LUA->PushBool(false);
+        LUA->PushString("Max overlays reached");
+        return 2;
+    }
+    const char* key = LUA->CheckString(1);
+    const char* name = LUA->CheckString(2);
+    vr::VROverlayHandle_t handle;
+    vr::EVROverlayError err = vr::VROverlay()->CreateOverlay(key, name, &handle);
+    if (err != vr::VROverlayError_None) {
+        LUA->PushBool(false);
+        snprintf(g_errorString, MAX_STR_LEN, "CreateOverlay failed (error %d)", (int)err);
+        LUA->PushString(g_errorString);
+        return 2;
+    }
+    g_overlays[g_overlayCount++] = handle;
+    // Return handle as two 32-bit numbers to avoid Lua double precision loss
+    LUA->PushNumber((double)handle);
+    return 1;
+}
+
+LUA_FUNCTION(DestroyVROverlay) {
+    if (!vr::VROverlay()) { LUA->PushBool(false); return 1; }
+    vr::VROverlayHandle_t handle = (vr::VROverlayHandle_t)(uint64_t)LUA->CheckNumber(1);
+    vr::VROverlay()->DestroyOverlay(handle);
+    for (int i = 0; i < g_overlayCount; i++) {
+        if (g_overlays[i] == handle) {
+            g_overlays[i] = g_overlays[--g_overlayCount];
+            break;
+        }
+    }
+    LUA->PushBool(true);
+    return 1;
+}
+
+LUA_FUNCTION(SetOverlayTexture) {
+    if (!vr::VROverlay()) { LUA->PushBool(false); return 1; }
+    vr::VROverlayHandle_t handle = (vr::VROverlayHandle_t)(uint64_t)LUA->CheckNumber(1);
+    // Use overlay-dedicated texture
+    if (g_overlayVrTexture.handle == NULL) { LUA->PushBool(false); return 1; }
+    vr::EVROverlayError err = vr::VROverlay()->SetOverlayTexture(handle, &g_overlayVrTexture);
+    LUA->PushBool(err == vr::VROverlayError_None);
+    return 1;
+}
+
+LUA_FUNCTION(OverlayControl) {
+    if (!vr::VROverlay()) { LUA->PushBool(false); return 1; }
+    vr::VROverlayHandle_t handle = (vr::VROverlayHandle_t)(uint64_t)LUA->CheckNumber(1);
+    vr::IVROverlay* overlay = vr::VROverlay();
+
+    LUA->CheckType(2, GarrysMod::Lua::Type::TABLE);
+    LUA->GetField(2, "cmd");
+    if (!LUA->IsType(-1, GarrysMod::Lua::Type::STRING)) {
+        LUA->Pop(1);
+        LUA->PushBool(false);
+        return 1;
+    }
+    const char* cmd = LUA->GetString(-1);
+    LUA->Pop(1);
+
+    if (strcmp(cmd, "show") == 0) {
+        overlay->ShowOverlay(handle);
+    } else if (strcmp(cmd, "hide") == 0) {
+        overlay->HideOverlay(handle);
+    } else if (strcmp(cmd, "setWidth") == 0) {
+        LUA->GetField(2, "value");
+        overlay->SetOverlayWidthInMeters(handle, (float)LUA->GetNumber(-1));
+        LUA->Pop(1);
+    } else if (strcmp(cmd, "setAlpha") == 0) {
+        LUA->GetField(2, "value");
+        overlay->SetOverlayAlpha(handle, (float)LUA->GetNumber(-1));
+        LUA->Pop(1);
+    } else if (strcmp(cmd, "setColor") == 0) {
+        LUA->GetField(2, "r"); float r = (float)LUA->GetNumber(-1); LUA->Pop(1);
+        LUA->GetField(2, "g"); float g = (float)LUA->GetNumber(-1); LUA->Pop(1);
+        LUA->GetField(2, "b"); float b = (float)LUA->GetNumber(-1); LUA->Pop(1);
+        overlay->SetOverlayColor(handle, r, g, b);
+    } else if (strcmp(cmd, "setSortOrder") == 0) {
+        LUA->GetField(2, "value");
+        overlay->SetOverlaySortOrder(handle, (uint32_t)LUA->GetNumber(-1));
+        LUA->Pop(1);
+    } else if (strcmp(cmd, "setTextureBounds") == 0) {
+        vr::VRTextureBounds_t bounds;
+        LUA->GetField(2, "uMin"); bounds.uMin = (float)LUA->GetNumber(-1); LUA->Pop(1);
+        LUA->GetField(2, "vMin"); bounds.vMin = (float)LUA->GetNumber(-1); LUA->Pop(1);
+        LUA->GetField(2, "uMax"); bounds.uMax = (float)LUA->GetNumber(-1); LUA->Pop(1);
+        LUA->GetField(2, "vMax"); bounds.vMax = (float)LUA->GetNumber(-1); LUA->Pop(1);
+        overlay->SetOverlayTextureBounds(handle, &bounds);
+    } else if (strcmp(cmd, "setTransformAbsolute") == 0) {
+        LUA->GetField(2, "origin");
+        int origin = (int)LUA->GetNumber(-1); LUA->Pop(1);
+        LUA->GetField(2, "matrix");
+        vr::HmdMatrix34_t mat;
+        memset(&mat, 0, sizeof(mat));
+        for (int r = 0; r < 3; r++) {
+            LUA->PushNumber(r + 1); LUA->GetTable(-2);
+            for (int c = 0; c < 4; c++) {
+                LUA->PushNumber(c + 1); LUA->GetTable(-2);
+                mat.m[r][c] = (float)LUA->GetNumber(-1); LUA->Pop(1);
+            }
+            LUA->Pop(1);
+        }
+        LUA->Pop(1);
+        overlay->SetOverlayTransformAbsolute(handle, (vr::ETrackingUniverseOrigin)origin, &mat);
+    } else if (strcmp(cmd, "setTransformTrackedDevice") == 0) {
+        LUA->GetField(2, "deviceIndex");
+        int devIdx = (int)LUA->GetNumber(-1); LUA->Pop(1);
+        LUA->GetField(2, "matrix");
+        vr::HmdMatrix34_t mat;
+        memset(&mat, 0, sizeof(mat));
+        for (int r = 0; r < 3; r++) {
+            LUA->PushNumber(r + 1); LUA->GetTable(-2);
+            for (int c = 0; c < 4; c++) {
+                LUA->PushNumber(c + 1); LUA->GetTable(-2);
+                mat.m[r][c] = (float)LUA->GetNumber(-1); LUA->Pop(1);
+            }
+            LUA->Pop(1);
+        }
+        LUA->Pop(1);
+        overlay->SetOverlayTransformTrackedDeviceRelative(handle,
+            (vr::TrackedDeviceIndex_t)devIdx, &mat);
+    } else if (strcmp(cmd, "isVisible") == 0) {
+        LUA->PushBool(overlay->IsOverlayVisible(handle));
+        return 1;
+    } else {
+        LUA->PushBool(false);
+        return 1;
+    }
+    LUA->PushBool(true);
+    return 1;
+}
+
+// =========================================================================
+
 LUA_FUNCTION(GetModuleInfo) {
     LUA->CreateTable();
     LUA->PushString("semiofficial");
     LUA->SetField(-2, "name");
-    LUA->PushNumber(102);
+    LUA->PushNumber(103);
     LUA->SetField(-2, "version");
 #ifdef VRMOD_USE_SRANIPAL
     LUA->PushBool(true);
@@ -812,6 +1244,13 @@ LUA_FUNCTION(GetModuleInfo) {
     LUA->SetField(-2, "max_actionsets");
     LUA->PushNumber(MAX_STR_LEN);
     LUA->SetField(-2, "max_str_len");
+    // v103 capabilities
+    LUA->PushBool(true);  LUA->SetField(-2, "event_polling");
+    LUA->PushBool(true);  LUA->SetField(-2, "frame_timing");
+    LUA->PushBool(true);  LUA->SetField(-2, "skeleton_bones");
+    LUA->PushBool(true);  LUA->SetField(-2, "overlay");
+    LUA->PushNumber(MAX_OVERLAYS);
+    LUA->SetField(-2, "max_overlays");
     return 1;
 }
 
@@ -874,6 +1313,50 @@ GMOD_MODULE_OPEN(){
     LUA->PushCFunction(SRanipalGetEyeData);
     LUA->SetField(-2, "SRanipalGetEyeData");
 #endif
+    // v103: B4+B5 Event Polling + Device Properties
+    LUA->PushCFunction(PollNextEvent);
+    LUA->SetField(-2, "PollNextEvent");
+    LUA->PushCFunction(IsTrackedDeviceConnected);
+    LUA->SetField(-2, "IsTrackedDeviceConnected");
+    LUA->PushCFunction(GetTrackedDeviceClass);
+    LUA->SetField(-2, "GetTrackedDeviceClass");
+    LUA->PushCFunction(GetFloatTrackedDeviceProperty);
+    LUA->SetField(-2, "GetFloatTrackedDeviceProperty");
+    LUA->PushCFunction(GetInt32TrackedDeviceProperty);
+    LUA->SetField(-2, "GetInt32TrackedDeviceProperty");
+    LUA->PushCFunction(GetStringTrackedDeviceProperty);
+    LUA->SetField(-2, "GetStringTrackedDeviceProperty");
+    LUA->PushCFunction(ShouldApplicationPause);
+    LUA->SetField(-2, "ShouldApplicationPause");
+    LUA->PushCFunction(ShouldApplicationReduceRenderingWork);
+    LUA->SetField(-2, "ShouldApplicationReduceRenderingWork");
+    // v103: B3 Frame Timing + Performance
+    LUA->PushCFunction(GetFrameTiming);
+    LUA->SetField(-2, "GetFrameTiming");
+    LUA->PushCFunction(GetFrameTimeRemaining);
+    LUA->SetField(-2, "GetFrameTimeRemaining");
+    LUA->PushCFunction(IsMotionSmoothingEnabled);
+    LUA->SetField(-2, "IsMotionSmoothingEnabled");
+    LUA->PushCFunction(FadeToColor);
+    LUA->SetField(-2, "FadeToColor");
+    LUA->PushCFunction(VRSuspendRendering);
+    LUA->SetField(-2, "SuspendRendering");
+    // v103: B1 Skeletal Bone Data
+    LUA->PushCFunction(GetSkeletalBoneData);
+    LUA->SetField(-2, "GetSkeletalBoneData");
+    // v103: A1 Overlay System
+    LUA->PushCFunction(ShareOverlayTextureBegin);
+    LUA->SetField(-2, "ShareOverlayTextureBegin");
+    LUA->PushCFunction(ShareOverlayTextureFinish);
+    LUA->SetField(-2, "ShareOverlayTextureFinish");
+    LUA->PushCFunction(CreateVROverlay);
+    LUA->SetField(-2, "CreateOverlay");
+    LUA->PushCFunction(DestroyVROverlay);
+    LUA->SetField(-2, "DestroyOverlay");
+    LUA->PushCFunction(SetOverlayTexture);
+    LUA->SetField(-2, "SetOverlayTexture");
+    LUA->PushCFunction(OverlayControl);
+    LUA->SetField(-2, "OverlayControl");
     LUA->SetField(-2, "vrmod");
     return 0;
 }

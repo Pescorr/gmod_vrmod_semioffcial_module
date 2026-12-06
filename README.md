@@ -1,4 +1,4 @@
-# VRMod Semiofficial Module (v102)
+# VRMod Semiofficial Module (v103)
 
 Enhanced C++ module for [VRMod](https://steamcommunity.com/workshop/filedetails/?id=1678408548) (Garry's Mod VR).
 
@@ -7,10 +7,15 @@ Built from the original open-source VRMod module by **catse** (zlib license).
 ## What this adds
 
 - **Keyboard input emulation from VR controllers** — send real keyboard input to Garry's Mod from VR. Game modes like TTT that only respond to keyboard input should now be playable in VR.
+- **OpenVR 2.15.6 SDK headers** — upgraded from 2019 OpenVR 1.2.10 (`IVRSystem_026`, `IVRCompositor_029`, `IVROverlay_028`, `IVRInput_011`, etc.).
+- **VR Overlay API** — `CreateVROverlay`, `DestroyVROverlay`, `OverlayControl`, `SetOverlayTexture`, `ShareOverlayTextureBegin`, `ShareOverlayTextureFinish`.
+- **Frame Timing & Performance API** — `GetFrameTiming`, `GetFrameTimeRemaining`, `IsMotionSmoothingEnabled`, `ShouldApplicationPause`, `ShouldApplicationReduceRenderingWork`, `VRSuspendRendering`, `FadeToColor`.
+- **Tracking, Skeletal & Device Property API** — `GetSkeletalBoneData`, `PollNextEvent`, `GetTrackedDeviceClass`, `IsTrackedDeviceConnected`, `GetFloatTrackedDeviceProperty`, `GetInt32TrackedDeviceProperty`, `GetStringTrackedDeviceProperty`.
+- **SubmitSharedTexture stability fixes** — 100ms timeout guard on GPU event query flush (prevents infinite hang) and null check before `VRCompositor()->Submit`.
 
 ## Download
 
-Pre-built Windows binaries are in the `release/` folder:
+Download pre-built Windows binaries from [Releases](../../releases) or the `release/` folder:
 - `gmcl_vrmod_win32.dll` — for 32-bit Garry's Mod
 - `gmcl_vrmod_win64.dll` — for 64-bit Garry's Mod (x86-64 branch)
 
@@ -42,12 +47,11 @@ Download the artifacts from the Actions tab.
 
 ## License
 
-zlib License — see [LICENSE](LICENSE)
-
-Original software copyright (c) 2019 Catse.
-Modified by the vrmod_semioffcial project, 2026.
+- Module source: zlib License — see [LICENSE](LICENSE) (Original software copyright (c) 2019 Catse; modified by the vrmod_semioffcial project, 2026)
+- OpenVR headers: BSD-3-Clause License — see [deps/openvr/LICENSE_openvr.txt](deps/openvr/LICENSE_openvr.txt)
 
 ## Related
 
 - [VRMod Semiofficial (Steam Workshop)](https://steamcommunity.com/sharedfiles/filedetails/?id=2780083257)
+- [VRMod Semiofficial (GitHub)](https://github.com/Pescorr/Gmod-VRMod-Semioffcial)
 - [Original VRMod (Steam Workshop)](https://steamcommunity.com/workshop/filedetails/?id=1678408548)
